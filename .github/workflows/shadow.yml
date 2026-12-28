@@ -1,0 +1,122 @@
+name: shadow
+# Compare both daily slots in dry mode after the 20:00 IST slot. Backfills never extend the seven-day streak.
+on:
+  schedule:
+    - cron: "40 14 * * *"
+  workflow_dispatch:
+    inputs:
+      date: { description: "IST date YYYY-MM-DD (default today)", required: false }
+permissions:
+  contents: read
+concurrency: { group: shadow, cancel-in-progress: false }
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.slot.outputs.ready }}
+    env:
+      PUBLISH_MODE: dry
+      START_VERSUS_SPLIT: ${{ vars.START_VERSUS_SPLIT }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - id: slot
+        env:
+          DATE: ${{ inputs.date }}
+        run: |
+          today="$(TZ=Asia/Kolkata date +%F)"
+          day="${DATE:-$today}"
+          [[ "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && ! "$day" > "$today" ]] || { echo "Use today or a past date in IST"; exit 1; }
+          start="${START_VERSUS_SPLIT:-2099-01-01}"
+          if [[ "$day" < "$start" ]]; then
+            echo "Before channel start $start; no shadow day recorded."
+          else
+            echo "ready=1" >> "$GITHUB_OUTPUT"
+          fi
+  render:
+    needs: compare
+    if: needs.compare.outputs.ready == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PUBLISH_MODE: dry
+      START_VERSUS_SPLIT: ${{ vars.START_VERSUS_SPLIT }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python -m pip install --quiet edge-tts==7.4.2
+      - run: npm ci --no-audit --no-fund
+      - id: versions
+        run: |
+          printf 'core=%s\n' "$(jq -r '."video-core"' versions.json)" >> "$GITHUB_OUTPUT"
+          printf 'style=%s\n' "$(jq -r '."style-kinetic-explainer"' versions.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: winplaybox-YT/video-core
+          ref: ${{ steps.versions.outputs.core }}
+          token: ${{ secrets.WINPLAYBOX_PRIVATE_TOKEN }}
+          persist-credentials: false
+          path: .private/core
+      - uses: actions/checkout@v4
+        with:
+          repository: winplaybox-YT/style-kinetic-explainer
+          ref: ${{ steps.versions.outputs.style }}
+          token: ${{ secrets.WINPLAYBOX_PRIVATE_TOKEN }}
+          persist-credentials: false
+          path: .private/style
+      - run: npm run private
+        env:
+          VIDEO_CORE_DIR: ${{ github.workspace }}/.private/core
+          STYLE_KINETIC_EXPLAINER_DIR: ${{ github.workspace }}/.private/style
+      - run: rm -rf .private
+      - name: Bundle pinned legacy and channel engines
+        run: |
+          legacy="$(bash scripts/prepare-legacy.sh)"
+          echo "LIVE_REPO_DIR=$legacy" >> "$GITHUB_ENV"
+          echo "LIVE_BUNDLE=$RUNNER_TEMP/legacy-bundle" >> "$GITHUB_ENV"
+          echo "OUR_BUNDLE=$RUNNER_TEMP/channel-bundle" >> "$GITHUB_ENV"
+          (cd "$legacy" && npx remotion bundle apps/studio/src/remotion/index.ts --out-dir "$RUNNER_TEMP/legacy-bundle" --log=error)
+          npx remotion bundle src/index.tsx --out-dir "$RUNNER_TEMP/channel-bundle" --log=error
+      - name: Compare today
+        id: cmp
+        env:
+          DATE: ${{ inputs.date }}
+        run: |
+          git fetch -q origin refs/heads/shadow:refs/remotes/origin/shadow && git show origin/shadow:shadow.json > shadow.json || echo '{}' > shadow.json
+          npx tsx scripts/shadow.ts ${DATE:+--date "$DATE"} --history shadow.json || echo "failed=1" >> "$GITHUB_OUTPUT"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: shadow-day, path: output/shadow/day.json, if-no-files-found: ignore, retention-days: 30 }
+      - if: steps.cmp.outputs.failed == '1'
+        run: exit 1
+  # Only job with write access: merges the day's result into shadow.json on the `shadow` branch. Runs no repo code.
+  save:
+    needs: render
+    if: always() && needs.render.result != 'cancelled' && needs.render.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - id: dl
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: shadow-day
+          path: ${{ runner.temp }}/day
+      - if: steps.dl.outcome == 'success'
+        uses: actions/checkout@v4
+      - if: steps.dl.outcome == 'success'
+        run: |
+          git config user.name "github-actions[bot]" && git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch -q origin +refs/heads/shadow:refs/remotes/origin/shadow; then git checkout -q origin/shadow; else git checkout -q --orphan shadow-new && git rm -rq --cached .; fi
+          [ -f shadow.json ] || echo '{}' > shadow.json
+          jq -S --slurpfile d "$RUNNER_TEMP/day/day.json" 'if (.[$d[0].date].ranOn == $d[0].date and $d[0].ranOn != $d[0].date) then . else .[$d[0].date] = $d[0] end' shadow.json > "$RUNNER_TEMP/shadow.json" && cp "$RUNNER_TEMP/shadow.json" shadow.json
+          git add shadow.json
+          if git diff --cached --quiet; then echo "shadow.json unchanged"; exit 0; fi
+          git commit -qm "shadow: $(jq -r .date "$RUNNER_TEMP/day/day.json")" && git push -q origin HEAD:refs/heads/shadow

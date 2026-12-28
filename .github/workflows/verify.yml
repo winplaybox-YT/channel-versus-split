@@ -1,0 +1,41 @@
+name: verify
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - id: versions
+        run: |
+          printf 'core=%s\n' "$(jq -r '."video-core"' versions.json)" >> "$GITHUB_OUTPUT"
+          printf 'style=%s\n' "$(jq -r '."style-kinetic-explainer"' versions.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: winplaybox-YT/video-core
+          ref: ${{ steps.versions.outputs.core }}
+          token: ${{ secrets.WINPLAYBOX_PRIVATE_TOKEN }}
+          persist-credentials: false
+          path: .private/core
+      - uses: actions/checkout@v4
+        with:
+          repository: winplaybox-YT/style-kinetic-explainer
+          ref: ${{ steps.versions.outputs.style }}
+          token: ${{ secrets.WINPLAYBOX_PRIVATE_TOKEN }}
+          persist-credentials: false
+          path: .private/style
+      - run: npm run private
+        env:
+          VIDEO_CORE_DIR: ${{ github.workspace }}/.private/core
+          STYLE_KINETIC_EXPLAINER_DIR: ${{ github.workspace }}/.private/style
+      - run: rm -rf .private
+      - run: npm run check
