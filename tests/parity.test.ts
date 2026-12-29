@@ -12,7 +12,7 @@ describe("pinned Remotion parity (posts 1–60)", () => {
     expect(slotTimeISO(date, SLOTS[slot]!)).toBe(publishAt);
     expect(meta(n)).toEqual(expected.meta);
     expect(answer(n)).toBe(expected.answer);
-    expect(resolve(n)).toEqual(expected.props);
+    expect(resolve(n)).toEqual({ ...expected.props, frameFades: true });
     expect(voice(n)).toEqual(expected.voice);
     expect(versusSplitDuration(resolve(n))).toBe(expected.duration);
   });

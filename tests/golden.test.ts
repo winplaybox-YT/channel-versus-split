@@ -16,6 +16,11 @@ test("checks every overlapping frame and measures audio and video separately", (
       "one or more frames below 0.98 SSIM", "minimum SSIM below 0.95", "loudness outside −14 ±1 LUFS"]);
 });
 
+test("can check Remotion video metrics separately from frame determinism", () => {
+  expect(compareVideo(media, media)).toEqual([]);
+  expect(compareVideo({ ...media, videoSeconds: 0.2 }, media)).toContain("video duration differs by more than one frame");
+});
+
 test("metadata preserves bytes and normalizes the legacy default for madeForKids", () => {
   const meta = { title: "A", description: "B\n", tags: ["C", "D"], caption: "E", language: "hi", categoryId: "28" };
   expect(metadataBytes(meta)).toBe('{"title":"A","description":"B\\n","tags":["C","D"],"caption":"E","madeForKids":false}');

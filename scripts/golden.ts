@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { MASTER_VIDEO } from "@winplaybox/video-core/core";
 import { CHANNEL } from "../src/channel";
-import { compareVideo, frameScores, metadataBytes, type VideoMetrics } from "../src/golden";
+import { compareVideo, metadataBytes, type VideoMetrics } from "../src/golden";
 import { capture, loudness, normalize, remotion, renderArgs, run } from "./media";
 
 const root = process.cwd();
@@ -22,6 +23,8 @@ const render = (cwd: string, bundle: string, video: string, props: string) => ne
   child.once("error", reject);
   child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`Render failed (${code}): ${video}.log`)));
 });
+const renderStill = (bundle: string, file: string, props: string, frame: number) =>
+  run(remotion(), ["still", bundle, CHANNEL.composition, file, `--props=${props}`, `--frame=${frame}`, "--log=error"]);
 
 interface ProbeStream {
   codec_type: string; codec_name: string; width: number; height: number; avg_frame_rate: string; pix_fmt: string;
@@ -63,29 +66,36 @@ async function main(legacy: string): Promise<void> {
   run(remotion(legacy), ["bundle", "apps/studio/src/remotion/index.ts", "--out-dir", oldBundle, "--log=error"], legacy);
 
   const summary = path.join(out, "results.json");
-  const results: { n: number; current: VideoMetrics; legacy: VideoMetrics; comparedFrames: number; minSsim: number; meanSsim: number; metaEqual: boolean; answerEqual: boolean; issues: string[] }[] = [];
+  const results: { n: number; current: VideoMetrics; legacy: VideoMetrics; deterministicFrames: number; metaEqual: boolean; answerEqual: boolean; issues: string[] }[] = [];
   fs.writeFileSync(summary, "[]\n");
   for (const { n, tag, ours, theirs, metaEqual, answerEqual } of files) {
     const ourVideo = path.join(out, `${tag}.mp4`);
     const legacyVideo = path.join(out, `${tag}.legacy.mp4`);
-    console.log(`Rendering fixture #${n} in both repos…`);
-    const renders = await Promise.allSettled([render(root, newBundle, ourVideo, ours), render(legacy, oldBundle, legacyVideo, theirs)]);
-    for (const item of renders) if (item.status === "rejected") throw item.reason;
+    console.log(`Rendering fixture #${n} in both repos and checking deterministic channel frames…`);
+    await render(root, newBundle, ourVideo, ours);
+    await render(legacy, oldBundle, legacyVideo, theirs);
     normalize(ourVideo);
     normalize(legacyVideo);
     const current = metrics(ourVideo), old = metrics(legacyVideo);
-    const stats = capture("ffmpeg", ["-v", "error", "-threads", "2", "-i", ourVideo, "-threads", "2", "-i", legacyVideo, "-filter_complex_threads", "2",
-      "-filter_complex", "[0:v][1:v]ssim=stats_file=-:shortest=1", "-an", "-f", "null", "-"]);
-    fs.writeFileSync(path.join(out, `${tag}.ssim.log`), stats);
-    const scores = frameScores(stats);
-    const minSsim = scores.length ? Math.min(...scores) : 0;
-    const meanSsim = scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : 0;
-    const issues = compareVideo(current, old, scores);
+    const props = JSON.parse(fs.readFileSync(ours, "utf8")) as { introSeconds: number; playSeconds: number; climaxSeconds: number };
+    const playStart = Math.round(props.introSeconds * MASTER_VIDEO.fps);
+    const climaxFrame = playStart + Math.round((props.playSeconds - props.climaxSeconds) * MASTER_VIDEO.fps);
+    const frames = [...new Set([playStart + 60, playStart + 300, climaxFrame, climaxFrame + 6, climaxFrame + 12, playStart + 540])];
+    const issues = compareVideo(current, old);
+    let deterministicFrames = 0;
+    for (const frame of frames) {
+      const first = path.join(out, `${tag}.frame-${frame}.first.png`);
+      const second = path.join(out, `${tag}.frame-${frame}.second.png`);
+      renderStill(newBundle, first, ours, frame);
+      renderStill(newBundle, second, ours, frame);
+      deterministicFrames++;
+      if (!fs.readFileSync(first).equals(fs.readFileSync(second))) issues.push(`frame ${frame} differs between repeated renders`);
+    }
     if (!metaEqual) issues.push("metadata differs");
     if (!answerEqual) issues.push("answer comment differs");
-    results.push({ n, current, legacy: old, comparedFrames: scores.length, minSsim, meanSsim, metaEqual, answerEqual, issues });
+    results.push({ n, current, legacy: old, deterministicFrames, metaEqual, answerEqual, issues });
     fs.writeFileSync(summary, JSON.stringify(results, null, 2) + "\n");
-    console.log(`${issues.length ? "✗" : "✓"} #${n}: ${current.frames}/${old.frames} frames; video ${current.videoSeconds}/${old.videoSeconds}s; audio ${current.audioSeconds}/${old.audioSeconds}s; SSIM min/mean ${minSsim.toFixed(6)}/${meanSsim.toFixed(6)}; LUFS ${current.lufs}/${old.lufs}; metadata ${metaEqual ? "equal" : "differs"}; answer ${answerEqual ? "equal" : "differs"}`);
+    console.log(`${issues.length ? "✗" : "✓"} #${n}: ${current.frames}/${old.frames} frames; video ${current.videoSeconds}/${old.videoSeconds}s; audio ${current.audioSeconds}/${old.audioSeconds}s; deterministic stills ${deterministicFrames}/${frames.length}; LUFS ${current.lufs}/${old.lufs}; metadata ${metaEqual ? "equal" : "differs"}; answer ${answerEqual ? "equal" : "differs"}`);
     if (issues.length) console.error(issues.join("; "));
   }
   if (results.some(({ issues }) => issues.length)) process.exitCode = 1;

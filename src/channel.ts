@@ -14,7 +14,7 @@ export const CHANNEL = {
 
 export interface PostMeta { title: string; description: string; tags: string[]; caption: string; language: string; categoryId: string; madeForKids?: boolean }
 
-export const resolve = versusSplitForDay;
+export const resolve = (n: number) => ({ ...versusSplitForDay(n), frameFades: true });
 export const voice = (n: number) => versusSplitVoiceLines(resolve(n));
 export const answer = (n: number) => versusSplitAnswerComment(resolve(n));
 
